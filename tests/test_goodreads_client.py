@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from goodreads_client import extract_user_id, parse_goodreads_csv, parse_rss_feed
+
+
+SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <guid>https://www.goodreads.com/review/show/7008187346?utm_medium=api&amp;utm_source=rss</guid>
+      <pubDate>Sun, 01 Mar 2026 09:42:18 -0800</pubDate>
+      <title>Clown Town (Slough House, #9)</title>
+      <link>https://www.goodreads.com/review/show/7008187346?utm_medium=api&amp;utm_source=rss</link>
+      <book_id>219517623</book_id>
+      <book_large_image_url>https://example.test/clown-town.jpg</book_large_image_url>
+      <book_description><![CDATA[<b>The ninth book in the series.</b>]]></book_description>
+      <book id="219517623">
+        <num_pages>336</num_pages>
+      </book>
+      <author_name>Mick Herron</author_name>
+      <isbn>1399800469</isbn>
+      <user_rating>4</user_rating>
+      <user_read_at>Sun, 1 Mar 2026 00:00:00 +0000</user_read_at>
+      <user_date_added>Sun, 01 Mar 2026 09:42:18 -0800</user_date_added>
+      <user_date_created>Fri, 15 Nov 2024 17:27:25 -0800</user_date_created>
+      <user_shelves>fiction, favorites</user_shelves>
+      <user_review></user_review>
+      <average_rating>4.29</average_rating>
+      <book_published>2025</book_published>
+    </item>
+  </channel>
+</rss>
+"""
+
+
+SAMPLE_CSV = """Book Id,Title,Author,My Rating,Average Rating,ISBN,ISBN13,Number of Pages,Year Published,Original Publication Year,Date Read,Date Added,Bookshelves,Exclusive Shelf,My Review
+219517623,"Clown Town (Slough House, #9)",Mick Herron,4,4.29,1399800469,9781399800465,336,2025,2025,2026/03/01,2026/03/01,"fiction, favorites",read,"Tight, funny, and mean."
+"""
+
+
+class GoodreadsClientTests(unittest.TestCase):
+    def test_extract_user_id_from_profile_url(self) -> None:
+        self.assertEqual(
+            extract_user_id("https://www.goodreads.com/user/show/152185079-sadman"),
+            "152185079",
+        )
+
+    def test_parse_rss_feed(self) -> None:
+        records = parse_rss_feed(SAMPLE_RSS, "read")
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.book_id, "219517623")
+        self.assertEqual(record.review_id, "7008187346")
+        self.assertEqual(record.author_name, "Mick Herron")
+        self.assertEqual(record.primary_shelf, "read")
+        self.assertIn("fiction", record.shelves)
+        self.assertEqual(record.user_rating, 4)
+        self.assertEqual(record.num_pages, 336)
+        self.assertEqual(record.published_year, 2025)
+        self.assertEqual(record.description, "The ninth book in the series.")
+
+    def test_parse_goodreads_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "goodreads_export.csv"
+            csv_path.write_text(SAMPLE_CSV, encoding="utf-8")
+            records = parse_goodreads_csv(csv_path)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.book_id, "219517623")
+        self.assertEqual(record.primary_shelf, "read")
+        self.assertIn("favorites", record.shelves)
+        self.assertEqual(record.user_review, "Tight, funny, and mean.")
+
+
+if __name__ == "__main__":
+    unittest.main()
