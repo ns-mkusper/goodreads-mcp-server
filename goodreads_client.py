@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import http.cookiejar
 import re
 import urllib.error
 import urllib.parse
@@ -9,11 +10,28 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Iterable
 
 
 GOODREADS_BASE_URL = "https://www.goodreads.com"
+GOODREADS_SIGNIN_URL = (
+    "https://www.goodreads.com/ap/signin"
+    "?openid.pape.max_auth_age=0"
+    "&openid.return_to=https%3A%2F%2Fwww.goodreads.com%2Fap-handler%2Fsignin"
+    "&language=en_US"
+    "&pageId=goodreads-social-site"
+    "&openid.assoc_handle=amzn_goodreads_web_na"
+    "&marketPlaceId=A1PQBFHBHS6YH1"
+    "&enable_global_account_creation=1"
+    "&openid.identity=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select"
+    "&metricIdentifier=amzn1.application.693804e4ed084b57b0eb96495af1f467"
+    "&openid.claimed_id=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select"
+    "&openid.mode=checkid_setup"
+    "&siteState=clientContext%3D258-8104128-4866629%2CsourceUrl%3Dhttps%253A%252F%252Fwww.goodreads.com%252F%2Csignature%3Dnull"
+    "&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0"
+)
 PROFILE_ID_RE = re.compile(r"/(?:user/show|review/list|review/list_rss)/(\d+)")
 REVIEW_ID_RE = re.compile(r"/review/show/(\d+)")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -21,6 +39,10 @@ HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 class GoodreadsConfigError(RuntimeError):
     """Raised when the Goodreads source configuration is incomplete."""
+
+
+class GoodreadsAuthError(RuntimeError):
+    """Raised when Goodreads account authentication or account state blocks access."""
 
 
 @dataclass(slots=True)
@@ -212,26 +234,177 @@ def parse_goodreads_csv(csv_path: str | Path) -> list[GoodreadsBookRecord]:
     return records
 
 
+class _HiddenInputParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fields: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "input":
+            return
+        attr_map = {key: (value or "") for key, value in attrs}
+        if attr_map.get("type", "").lower() != "hidden":
+            return
+        name = attr_map.get("name", "").strip()
+        if not name:
+            return
+        self.fields[name] = attr_map.get("value", "")
+
+
+def _extract_hidden_inputs(html_text: str) -> dict[str, str]:
+    parser = _HiddenInputParser()
+    parser.feed(html_text)
+    return parser.fields
+
+
+def _extract_profile_id_from_text(text: str) -> str | None:
+    match = PROFILE_ID_RE.search(text)
+    if not match:
+        return None
+    return match.group(1)
+
+
+def _looks_like_html(payload: str) -> bool:
+    prefix = payload.lstrip()[:32].lower()
+    return prefix.startswith("<!doctype html") or prefix.startswith("<html")
+
+
+def _looks_like_sign_in_page(payload: str) -> bool:
+    lowered = payload.lower()
+    return (
+        "goodreads sign in" in lowered
+        or "<title>sign in" in lowered
+        or ('name="email"' in lowered and 'name="password"' in lowered)
+    )
+
+
+def _requires_password_reset(final_url: str, payload: str) -> bool:
+    lowered_url = final_url.lower()
+    lowered_payload = payload.lower()
+    return (
+        "/forgotpassword/reverification" in lowered_url
+        or "password reset required" in lowered_payload
+        or "one time password (otp)" in lowered_payload
+    )
+
+
 class GoodreadsRssClient:
     def __init__(
         self,
         *,
         profile_url: str | None = None,
         user_id: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
         timeout_seconds: int = 20,
         user_agent: str = "openteams-goodreads-mcp/1.0",
     ) -> None:
         self.profile_url = profile_url
         self.user_id = extract_user_id(profile_url, user_id) if (profile_url or user_id) else None
+        self.user = user.strip() if user else None
+        self.password = password or None
         self.timeout_seconds = timeout_seconds
         self.user_agent = user_agent
+        self._cookie_jar: http.cookiejar.CookieJar | None = None
+        self._opener: urllib.request.OpenerDirector | None = None
+        self._authenticated = False
 
     def configured(self) -> bool:
-        return bool(self.user_id)
+        return bool(self.user_id or self.profile_url or (self.user and self.password))
+
+    def _ensure_opener(self) -> urllib.request.OpenerDirector:
+        if self._opener is None:
+            self._cookie_jar = http.cookiejar.CookieJar()
+            self._opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(self._cookie_jar)
+            )
+        return self._opener
+
+    def _request(
+        self,
+        url: str,
+        *,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[str, str]:
+        request_headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        if headers:
+            request_headers.update(headers)
+        if data is not None:
+            request_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        request = urllib.request.Request(url, data=data, headers=request_headers)
+        opener = self._ensure_opener() if (self.user and self.password) else urllib.request.build_opener()
+        try:
+            with opener.open(request, timeout=self.timeout_seconds) as response:
+                return response.geturl(), response.read().decode("utf-8", "ignore")
+        except urllib.error.HTTPError as exc:
+            details = exc.read().decode("utf-8", "ignore")
+            raise RuntimeError(
+                f"Goodreads request failed: HTTP {exc.code} {details[:200]}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Goodreads request failed: {exc.reason}") from exc
+
+    def _ensure_authenticated(self) -> None:
+        if self._authenticated or not (self.user and self.password):
+            return
+
+        _, signin_page = self._request(GOODREADS_SIGNIN_URL)
+        form_fields = _extract_hidden_inputs(signin_page)
+        form_fields["email"] = self.user
+        form_fields["password"] = self.password
+        form_fields["rememberMe"] = "true"
+        form_fields["metadata1"] = "true"
+        payload = urllib.parse.urlencode(form_fields).encode()
+
+        final_url, response_body = self._request(
+            GOODREADS_SIGNIN_URL,
+            data=payload,
+            headers={
+                "Origin": GOODREADS_BASE_URL,
+                "Referer": GOODREADS_SIGNIN_URL,
+            },
+        )
+        if _requires_password_reset(final_url, response_body):
+            raise GoodreadsAuthError(
+                "Goodreads requires a password reset / OTP verification before this account can be used."
+            )
+        if "/user/sign_in" in final_url or _looks_like_sign_in_page(response_body):
+            raise GoodreadsAuthError("Goodreads authentication failed with the supplied credentials.")
+        self._authenticated = True
+
+    def _resolve_user_id(self) -> str:
+        if self.user_id:
+            return self.user_id
+        if self.profile_url:
+            self.user_id = extract_user_id(self.profile_url, None)
+            return self.user_id
+        if not (self.user and self.password):
+            raise GoodreadsConfigError(
+                "Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID, or GOODREADS_USER and GOODREADS_PASS."
+            )
+
+        self._ensure_authenticated()
+        for candidate_url in (
+            f"{GOODREADS_BASE_URL}/review/list",
+            f"{GOODREADS_BASE_URL}/mybooks",
+            GOODREADS_BASE_URL,
+        ):
+            final_url, body = self._request(candidate_url)
+            resolved_user_id = _extract_profile_id_from_text(final_url) or _extract_profile_id_from_text(body)
+            if resolved_user_id:
+                self.user_id = resolved_user_id
+                return self.user_id
+
+        raise GoodreadsAuthError(
+            "Authenticated Goodreads session did not reveal a user id. Set GOODREADS_USER_ID or GOODREADS_PROFILE_URL explicitly."
+        )
 
     def _rss_url(self, shelf: str, page: int, per_page: int) -> str:
-        if not self.user_id:
-            raise GoodreadsConfigError("Goodreads user identity is not configured.")
+        user_id = self._resolve_user_id()
         query = urllib.parse.urlencode(
             {
                 "page": page,
@@ -241,35 +414,42 @@ class GoodreadsRssClient:
                 "order": "d",
             }
         )
-        return f"{GOODREADS_BASE_URL}/review/list_rss/{self.user_id}?{query}"
+        return f"{GOODREADS_BASE_URL}/review/list_rss/{user_id}?{query}"
 
     def fetch_shelf_records(
         self, shelf: str, *, max_pages: int = 10, per_page: int = 100
     ) -> tuple[list[GoodreadsBookRecord], int]:
-        if not self.user_id:
-            raise GoodreadsConfigError("Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID before syncing.")
+        if not self.configured():
+            raise GoodreadsConfigError(
+                "Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID, or GOODREADS_USER and GOODREADS_PASS before syncing."
+            )
+
+        self._resolve_user_id()
+        self._ensure_authenticated()
 
         records: list[GoodreadsBookRecord] = []
         pages_fetched = 0
         for page in range(1, max_pages + 1):
-            request = urllib.request.Request(
+            final_url, payload = self._request(
                 self._rss_url(shelf, page, per_page),
-                headers={"User-Agent": self.user_agent, "Accept": "application/rss+xml, application/xml;q=0.9"},
+                headers={
+                    "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8",
+                },
             )
+            if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
+                raise GoodreadsAuthError(
+                    f"Goodreads redirected shelf {shelf!r} to sign-in instead of returning RSS."
+                )
+            if _looks_like_html(payload):
+                raise GoodreadsAuthError(
+                    f"Goodreads returned HTML for shelf {shelf!r} instead of RSS. The profile may be private or the session may be invalid."
+                )
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                    payload = response.read().decode("utf-8")
-            except urllib.error.HTTPError as exc:
-                details = exc.read().decode("utf-8", "ignore")
+                page_records = parse_rss_feed(payload, shelf)
+            except ET.ParseError as exc:
                 raise RuntimeError(
-                    f"Goodreads RSS request failed for shelf {shelf!r}: HTTP {exc.code} {details[:200]}"
+                    f"Goodreads RSS response for shelf {shelf!r} was not valid XML."
                 ) from exc
-            except urllib.error.URLError as exc:
-                raise RuntimeError(
-                    f"Goodreads RSS request failed for shelf {shelf!r}: {exc.reason}"
-                ) from exc
-
-            page_records = parse_rss_feed(payload, shelf)
             pages_fetched += 1
             if not page_records:
                 break

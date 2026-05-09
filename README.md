@@ -11,9 +11,11 @@ It keeps a local SQLite store of:
 - read dates
 - sync metadata
 
-The current live adapter uses Goodreads public shelf RSS feeds. A Goodreads CSV
-export can be used as a bootstrap or repair input, but it is not the primary
-path.
+The current live adapter uses Goodreads shelf RSS feeds backed by a local
+normalized store. It can run against a public Goodreads profile or sign in with
+Goodreads credentials and discover the profile identity automatically. A
+Goodreads CSV export can be used as a bootstrap or repair input, but it is not
+the primary path.
 
 ## Tools
 
@@ -27,18 +29,25 @@ path.
 
 ## Environment
 
-Set at least one of:
+Set either a public Goodreads identity:
 
 ```bash
 GOODREADS_PROFILE_URL='https://www.goodreads.com/user/show/12345678-your-name'
 GOODREADS_USER_ID='12345678'
 ```
 
+Or Goodreads credentials:
+
+```bash
+GOODREADS_USER='you@example.com'
+GOODREADS_PASS='app-password-or-goodreads-password'
+```
+
 Optional settings:
 
 ```bash
 GOODREADS_SHELVES='read,currently-reading,to-read'
-GOODREADS_AUTO_REFRESH_MINUTES='360'
+GOODREADS_AUTO_REFRESH_MINUTES='0'
 GOODREADS_SYNC_PAGE_LIMIT='10'
 GOODREADS_PER_PAGE='100'
 GOODREADS_HTTP_TIMEOUT_SECONDS='20'
@@ -49,6 +58,10 @@ FASTMCP_HOST='0.0.0.0'
 FASTMCP_PORT='8777'
 FASTMCP_LOG_LEVEL='INFO'
 ```
+
+`GOODREADS_AUTO_REFRESH_MINUTES=0` means the server refreshes on every query.
+If refresh fails after a successful sync, it keeps serving the last cached
+snapshot and records the sync error in status.
 
 ## Run locally
 
@@ -70,7 +83,8 @@ http://127.0.0.1:8777/mcp
 ```bash
 docker build -t goodreads-mcp-server .
 docker run --rm -p 8777:8777 \
-  -e GOODREADS_PROFILE_URL='https://www.goodreads.com/user/show/12345678-your-name' \
+  -e GOODREADS_USER='you@example.com' \
+  -e GOODREADS_PASS='secret' \
   -v "$PWD/data:/data" \
   goodreads-mcp-server
 ```

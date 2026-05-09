@@ -22,6 +22,8 @@ class GoodreadsService:
         self.client = GoodreadsRssClient(
             profile_url=os.getenv("GOODREADS_PROFILE_URL", "").strip() or None,
             user_id=os.getenv("GOODREADS_USER_ID", "").strip() or None,
+            user=os.getenv("GOODREADS_USER", "").strip() or None,
+            password=os.getenv("GOODREADS_PASS", "") or None,
             timeout_seconds=int(os.getenv("GOODREADS_HTTP_TIMEOUT_SECONDS", "20")),
             user_agent=os.getenv("GOODREADS_USER_AGENT", "openteams-goodreads-mcp/1.0"),
         )
@@ -59,9 +61,21 @@ class GoodreadsService:
         self.ensure_initialized()
         if not self.client.configured():
             return None
-        if not self.store.needs_refresh(self.default_shelves, self.auto_refresh_minutes):
+        if self.auto_refresh_minutes > 0 and not self.store.needs_refresh(
+            self.default_shelves,
+            self.auto_refresh_minutes,
+        ):
             return None
-        return self.sync_public_profile(force=False)
+        try:
+            return self.sync_public_profile(force=self.auto_refresh_minutes <= 0)
+        except Exception:
+            if self.store.has_books():
+                return {
+                    "refreshed": False,
+                    "reason": "refresh failed; using cached data",
+                    "status": self.store.get_sync_status(),
+                }
+            raise
 
     def sync_public_profile(
         self,
@@ -72,11 +86,17 @@ class GoodreadsService:
     ) -> dict[str, Any]:
         self.ensure_initialized()
         if not self.client.configured():
-            raise GoodreadsConfigError("Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID before syncing.")
+            raise GoodreadsConfigError(
+                "Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID, or GOODREADS_USER and GOODREADS_PASS before syncing."
+            )
 
         shelves = shelves or self.default_shelves
         page_limit = max_pages_per_shelf or self.sync_page_limit
-        if not force and not self.store.needs_refresh(shelves, self.auto_refresh_minutes):
+        if (
+            not force
+            and self.auto_refresh_minutes > 0
+            and not self.store.needs_refresh(shelves, self.auto_refresh_minutes)
+        ):
             return {
                 "refreshed": False,
                 "reason": "data is already fresh",
@@ -85,17 +105,28 @@ class GoodreadsService:
 
         results = []
         for shelf in shelves:
-            records, pages_fetched = self.client.fetch_shelf_records(
-                shelf,
-                max_pages=page_limit,
-                per_page=self.per_page,
-            )
+            try:
+                records, pages_fetched = self.client.fetch_shelf_records(
+                    shelf,
+                    max_pages=page_limit,
+                    per_page=self.per_page,
+                )
+            except Exception as exc:
+                self.store.set_sync_state(
+                    shelf,
+                    item_count=0,
+                    pages_fetched=0,
+                    source="rss",
+                    error=str(exc),
+                )
+                raise
             self.store.upsert_records(records)
             self.store.set_sync_state(
                 shelf,
                 item_count=len(records),
                 pages_fetched=pages_fetched,
                 source="rss",
+                error=None,
             )
             results.append(
                 {
@@ -116,7 +147,10 @@ class GoodreadsService:
         status = self.store.get_sync_status()
         status["configured"] = self.client.configured()
         status["user_id"] = self.client.user_id
+        status["profile_url"] = self.client.profile_url
+        status["using_credentials"] = bool(self.client.user and self.client.password)
         status["default_shelves"] = self.default_shelves
+        status["auto_refresh_minutes"] = self.auto_refresh_minutes
         return status
 
 

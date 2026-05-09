@@ -4,7 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from goodreads_client import extract_user_id, parse_goodreads_csv, parse_rss_feed
+from goodreads_client import (
+    _extract_hidden_inputs,
+    _extract_profile_id_from_text,
+    _requires_password_reset,
+    extract_user_id,
+    parse_goodreads_csv,
+    parse_rss_feed,
+)
 
 
 SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
@@ -41,6 +48,28 @@ SAMPLE_CSV = """Book Id,Title,Author,My Rating,Average Rating,ISBN,ISBN13,Number
 219517623,"Clown Town (Slough House, #9)",Mick Herron,4,4.29,1399800469,9781399800465,336,2025,2025,2026/03/01,2026/03/01,"fiction, favorites",read,"Tight, funny, and mean."
 """
 
+SAMPLE_SIGNIN_PAGE = """
+<html>
+  <body>
+    <form method="post">
+      <input type="hidden" name="appActionToken" value="abc123" />
+      <input type="hidden" name="openid.return_to" value="https://www.goodreads.com/ap-handler/signin" />
+      <input type="email" name="email" value="" />
+      <input type="password" name="password" value="" />
+    </form>
+  </body>
+</html>
+"""
+
+SAMPLE_PASSWORD_RESET_PAGE = """
+<html>
+  <body>
+    <h1>Password reset required</h1>
+    <p>We'll send a One Time Password (OTP) to authenticate the password change.</p>
+  </body>
+</html>
+"""
+
 
 class GoodreadsClientTests(unittest.TestCase):
     def test_extract_user_id_from_profile_url(self) -> None:
@@ -74,6 +103,23 @@ class GoodreadsClientTests(unittest.TestCase):
         self.assertEqual(record.primary_shelf, "read")
         self.assertIn("favorites", record.shelves)
         self.assertEqual(record.user_review, "Tight, funny, and mean.")
+
+    def test_extract_hidden_inputs(self) -> None:
+        fields = _extract_hidden_inputs(SAMPLE_SIGNIN_PAGE)
+        self.assertEqual(fields["appActionToken"], "abc123")
+        self.assertIn("openid.return_to", fields)
+
+    def test_password_reset_detection(self) -> None:
+        self.assertTrue(
+            _requires_password_reset(
+                "https://www.goodreads.com/ap/forgotpassword/reverification",
+                SAMPLE_PASSWORD_RESET_PAGE,
+            )
+        )
+
+    def test_extract_profile_id_from_html_text(self) -> None:
+        html = '<a href="/review/list/152185079?shelf=read">My Books</a>'
+        self.assertEqual(_extract_profile_id_from_text(html), "152185079")
 
 
 if __name__ == "__main__":
