@@ -7,6 +7,7 @@ from pathlib import Path
 from goodreads_client import (
     _extract_hidden_inputs,
     _extract_profile_id_from_text,
+    _requires_browser_verification,
     _requires_password_reset,
     extract_user_id,
     parse_goodreads_csv,
@@ -70,6 +71,16 @@ SAMPLE_PASSWORD_RESET_PAGE = """
 </html>
 """
 
+SAMPLE_BROWSER_VERIFICATION_PAGE = """
+<html>
+  <head><title>Authentication required</title></head>
+  <body>
+    <h1>Solve this puzzle to protect your account</h1>
+    <p>Choose all the belts</p>
+  </body>
+</html>
+"""
+
 
 class GoodreadsClientTests(unittest.TestCase):
     def test_extract_user_id_from_profile_url(self) -> None:
@@ -114,6 +125,14 @@ class GoodreadsClientTests(unittest.TestCase):
             _requires_password_reset(
                 "https://www.goodreads.com/ap/forgotpassword/reverification",
                 SAMPLE_PASSWORD_RESET_PAGE,
+            )
+        )
+
+    def test_browser_verification_detection(self) -> None:
+        self.assertTrue(
+            _requires_browser_verification(
+                "https://www.goodreads.com/ap/cvf/request?arb=example",
+                SAMPLE_BROWSER_VERIFICATION_PAGE,
             )
         )
 

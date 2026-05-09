@@ -288,6 +288,17 @@ def _requires_password_reset(final_url: str, payload: str) -> bool:
     )
 
 
+def _requires_browser_verification(final_url: str, payload: str) -> bool:
+    lowered_url = final_url.lower()
+    lowered_payload = payload.lower()
+    return (
+        "/ap/cvf/request" in lowered_url
+        or "authentication required" in lowered_payload
+        or "solve this puzzle to protect your account" in lowered_payload
+        or "choose all the belts" in lowered_payload
+    )
+
+
 class GoodreadsRssClient:
     def __init__(
         self,
@@ -371,6 +382,10 @@ class GoodreadsRssClient:
         if _requires_password_reset(final_url, response_body):
             raise GoodreadsAuthError(
                 "Goodreads requires a password reset / OTP verification before this account can be used."
+            )
+        if _requires_browser_verification(final_url, response_body):
+            raise GoodreadsAuthError(
+                "Goodreads presented an interactive browser verification puzzle. Use a public Goodreads profile URL/user id, or complete the sign-in manually in a browser-backed flow."
             )
         if "/user/sign_in" in final_url or _looks_like_sign_in_page(response_body):
             raise GoodreadsAuthError("Goodreads authentication failed with the supplied credentials.")
