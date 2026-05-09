@@ -3,8 +3,11 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from goodreads_client import (
+    GoodreadsAuthError,
+    GoodreadsRssClient,
     _extract_hidden_inputs,
     _extract_profile_id_from_text,
     _requires_browser_verification,
@@ -139,6 +142,54 @@ class GoodreadsClientTests(unittest.TestCase):
     def test_extract_profile_id_from_html_text(self) -> None:
         html = '<a href="/review/list/152185079?shelf=read">My Books</a>'
         self.assertEqual(_extract_profile_id_from_text(html), "152185079")
+
+    def test_public_profile_fetch_skips_authentication(self) -> None:
+        client = GoodreadsRssClient(
+            profile_url="https://www.goodreads.com/user/show/33494702-tadek",
+            user="reader@example.com",
+            password="secret",
+        )
+        with patch.object(client, "_ensure_authenticated", side_effect=AssertionError("auth not expected")):
+            with patch.object(client, "_request", return_value=("https://www.goodreads.com/review/list_rss/33494702?page=1", SAMPLE_RSS)):
+                records, pages = client.fetch_shelf_records("read", max_pages=1, per_page=100)
+        self.assertEqual(pages, 1)
+        self.assertEqual(len(records), 1)
+
+    def test_private_profile_falls_back_to_authentication(self) -> None:
+        client = GoodreadsRssClient(
+            user_id="33494702",
+            user="reader@example.com",
+            password="secret",
+        )
+        responses = [
+            ("https://www.goodreads.com/user/sign_in", "<html><title>Sign in</title><input name=\"email\" /><input name=\"password\" /></html>"),
+            ("https://www.goodreads.com/review/list_rss/33494702?page=1", SAMPLE_RSS),
+        ]
+
+        def fake_request(*_args, **_kwargs):
+            return responses.pop(0)
+
+        with patch.object(client, "_ensure_authenticated") as ensure_authenticated:
+            with patch.object(client, "_request", side_effect=fake_request):
+                records, pages = client.fetch_shelf_records("read", max_pages=1, per_page=100)
+        ensure_authenticated.assert_called_once()
+        self.assertEqual(pages, 1)
+        self.assertEqual(len(records), 1)
+
+    def test_private_profile_without_working_auth_raises(self) -> None:
+        client = GoodreadsRssClient(
+            user_id="33494702",
+            user="reader@example.com",
+            password="secret",
+        )
+        with patch.object(
+            client,
+            "_request",
+            return_value=("https://www.goodreads.com/user/sign_in", "<html><title>Sign in</title><input name=\"email\" /><input name=\"password\" /></html>"),
+        ):
+            with patch.object(client, "_ensure_authenticated"):
+                with self.assertRaises(GoodreadsAuthError):
+                    client.fetch_shelf_records("read", max_pages=1, per_page=100)
 
 
 if __name__ == "__main__":

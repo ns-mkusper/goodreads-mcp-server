@@ -431,6 +431,28 @@ class GoodreadsRssClient:
         )
         return f"{GOODREADS_BASE_URL}/review/list_rss/{user_id}?{query}"
 
+    def _fetch_rss_payload(self, shelf: str, page: int, per_page: int) -> tuple[str, str]:
+        final_url, payload = self._request(
+            self._rss_url(shelf, page, per_page),
+            headers={
+                "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8",
+            },
+        )
+        if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
+            if self.user and self.password and not self._authenticated:
+                self._ensure_authenticated()
+                final_url, payload = self._request(
+                    self._rss_url(shelf, page, per_page),
+                    headers={
+                        "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8",
+                    },
+                )
+            if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
+                raise GoodreadsAuthError(
+                    f"Goodreads redirected shelf {shelf!r} to sign-in instead of returning RSS."
+                )
+        return final_url, payload
+
     def fetch_shelf_records(
         self, shelf: str, *, max_pages: int = 10, per_page: int = 100
     ) -> tuple[list[GoodreadsBookRecord], int]:
@@ -440,21 +462,11 @@ class GoodreadsRssClient:
             )
 
         self._resolve_user_id()
-        self._ensure_authenticated()
 
         records: list[GoodreadsBookRecord] = []
         pages_fetched = 0
         for page in range(1, max_pages + 1):
-            final_url, payload = self._request(
-                self._rss_url(shelf, page, per_page),
-                headers={
-                    "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8",
-                },
-            )
-            if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
-                raise GoodreadsAuthError(
-                    f"Goodreads redirected shelf {shelf!r} to sign-in instead of returning RSS."
-                )
+            final_url, payload = self._fetch_rss_payload(shelf, page, per_page)
             if _looks_like_html(payload):
                 raise GoodreadsAuthError(
                     f"Goodreads returned HTML for shelf {shelf!r} instead of RSS. The profile may be private or the session may be invalid."
