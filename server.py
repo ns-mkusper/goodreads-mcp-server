@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from pathlib import Path
@@ -36,6 +37,7 @@ class GoodreadsService:
         self.per_page = int(os.getenv("GOODREADS_PER_PAGE", "100"))
         self.bootstrap_csv_path = os.getenv("GOODREADS_BOOTSTRAP_CSV_PATH", "").strip()
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._initialized = False
 
     def ensure_initialized(self) -> None:
@@ -58,6 +60,13 @@ class GoodreadsService:
             self._initialized = True
 
     def maybe_refresh(self) -> dict[str, Any] | None:
+        """Keep the store fresh without making read tools wait on Goodreads.
+
+        A full shelf sync is dozens of RSS pages (over a minute for a large
+        library), longer than MCP clients wait for a tool call. With cached
+        books the refresh runs in a background thread and the caller gets the
+        cached data right away; only an empty store syncs inline.
+        """
         self.ensure_initialized()
         if not self.client.configured():
             return None
@@ -66,16 +75,27 @@ class GoodreadsService:
             self.auto_refresh_minutes,
         ):
             return None
-        try:
-            return self.sync_public_profile(force=self.auto_refresh_minutes <= 0)
-        except Exception:
-            if self.store.has_books():
-                return {
-                    "refreshed": False,
-                    "reason": "refresh failed; using cached data",
-                    "status": self.store.get_sync_status(),
-                }
-            raise
+        if not self.store.has_books():
+            return self.sync_public_profile(force=True)
+        if self.refresh_in_background():
+            return {"refreshed": False, "reason": "refresh started in background; using cached data"}
+        return {"refreshed": False, "reason": "refresh already running; using cached data"}
+
+    def refresh_in_background(self) -> bool:
+        """Start one background sync; False if one is already running."""
+        if not self._refresh_lock.acquire(blocking=False):
+            return False
+
+        def run() -> None:
+            try:
+                self.sync_public_profile(force=True)
+            except Exception:
+                logging.exception("background Goodreads refresh failed; keeping cached data")
+            finally:
+                self._refresh_lock.release()
+
+        threading.Thread(target=run, name="goodreads-refresh", daemon=True).start()
+        return True
 
     def sync_public_profile(
         self,

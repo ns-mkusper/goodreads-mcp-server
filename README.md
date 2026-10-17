@@ -59,7 +59,9 @@ FASTMCP_PORT='8777'
 FASTMCP_LOG_LEVEL='INFO'
 ```
 
-`GOODREADS_AUTO_REFRESH_MINUTES=0` means the server refreshes on every query.
+`GOODREADS_AUTO_REFRESH_MINUTES=0` means every query triggers a refresh. Queries never wait
+for it: once the store has books, refreshes run in the background (one at a time) and
+queries answer from the cached data. Only an empty store syncs before answering.
 If refresh fails after a successful sync, it keeps serving the last cached
 snapshot and records the sync error in status.
 
