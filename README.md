@@ -11,15 +11,15 @@ It keeps a local SQLite store of:
 - read dates
 - sync metadata
 
-The current live adapter uses Goodreads shelf RSS feeds backed by a local
-normalized store. Goodreads removed the public `list_rss` endpoint (it now
-returns HTTP 404, even when authenticated), so when RSS 404s the client
-authenticates and falls back to scraping the authenticated HTML shelf
-list (`/review/list`). HTML rows carry ratings/dates but not review
-bodies, so previously synced review text is preserved from the cache. It can run against a public Goodreads profile or sign in with
-Goodreads credentials and discover the profile identity automatically. A
-Goodreads CSV export can be used as a bootstrap or repair input, but it is not
-the primary path.
+Goodreads removed the shelf RSS feed (`/review/list_rss` returns HTTP 404),
+public shelf pages now redirect to sign-in, and the Amazon password sign-in
+ends in a CAPTCHA puzzle for scripted clients. The live source is therefore
+the signed-in HTML shelf list (`/review/list/<id>`), using a session cookie
+exported from a browser that is logged in to Goodreads. That page carries
+everything the feed did except book descriptions: ratings (now in quarter
+stars), full review text, read/added dates, shelves, ISBN, pages, and cover.
+
+A Goodreads CSV export can still be used as a bootstrap or repair input.
 
 ## Tools
 
@@ -33,26 +33,36 @@ the primary path.
 
 ## Environment
 
-Set either a public Goodreads identity:
+Give the server a logged-in browser session, either as a file or as the
+raw `Cookie` header value copied from the browser dev tools:
 
 ```bash
-GOODREADS_PROFILE_URL='https://www.goodreads.com/user/show/12345678-your-name'
-GOODREADS_USER_ID='12345678'
+GOODREADS_COOKIE_FILE='/imports/goodreads_cookies.txt'   # Netscape cookies.txt
+GOODREADS_COOKIE='at-main=...; sess-at-main=...; ubid-main=...; ...'
 ```
 
-Or Goodreads credentials:
+Pass every Goodreads cookie, not just a few: Goodreads mints its own
+`_session_id2` from the long-lived Amazon tokens (`at-main` and friends,
+valid for about a year), and no smaller subset was enough in testing. To
+export them from Firefox:
 
 ```bash
-GOODREADS_USER='you@example.com'
-GOODREADS_PASS='app-password-or-goodreads-password'
+scripts/export_firefox_cookies.py > goodreads_cookies.txt   # or --profile <dir>
 ```
+
+The user id is discovered from the session. Set `GOODREADS_USER_ID` or
+`GOODREADS_PROFILE_URL` to skip that lookup. When the session expires, the
+sync status shows an error saying so; export fresh cookies and restart.
+
+`GOODREADS_USER` / `GOODREADS_PASS` still drive the old Amazon sign-in, but
+Goodreads now answers it with a CAPTCHA puzzle, so it rarely works.
 
 Optional settings:
 
 ```bash
 GOODREADS_SHELVES='read,currently-reading,to-read'
 GOODREADS_AUTO_REFRESH_MINUTES='0'
-GOODREADS_SYNC_PAGE_LIMIT='10'
+GOODREADS_SYNC_PAGE_LIMIT='10'   # pages per shelf; 10 x 100 caps a shelf at 1000 books
 GOODREADS_PER_PAGE='100'
 GOODREADS_HTTP_TIMEOUT_SECONDS='20'
 GOODREADS_USER_AGENT='openteams-goodreads-mcp/1.0'
@@ -89,8 +99,8 @@ http://127.0.0.1:8777/mcp
 ```bash
 docker build -t goodreads-mcp-server .
 docker run --rm -p 8777:8777 \
-  -e GOODREADS_USER='you@example.com' \
-  -e GOODREADS_PASS='secret' \
+  -e GOODREADS_COOKIE_FILE=/imports/goodreads_cookies.txt \
+  -v "$PWD/goodreads_cookies.txt:/imports/goodreads_cookies.txt:ro" \
   -v "$PWD/data:/data" \
   goodreads-mcp-server
 ```

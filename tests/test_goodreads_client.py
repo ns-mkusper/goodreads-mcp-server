@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from goodreads_client import (
     GoodreadsAuthError,
+    load_session_cookies,
     GoodreadsRssClient,
     _extract_hidden_inputs,
     _extract_profile_id_from_text,
@@ -200,17 +201,57 @@ if __name__ == "__main__":
 
 SAMPLE_HTML_PAGE = """
 <table id="booksBody">
-  <tr id="review_9164362597" class="bookalike review">
-    <td class="field title"><div class="value"><a title="Mouse" href="/book/show/52028874">Mouse</a></div></td>
-    <td class="field author"><div class="value"><a href="/author/show/8816506.Sayaka_Murata">Murata, Sayaka</a></div></td>
-    <td class="field isbn13"><div class="value">9784062769129</div></td>
-    <td class="field num_pages"><div class="value"><nobr>189 <span class="greyText">pp</span></nobr></div></td>
-    <td class="field avg_rating"><div class="value">3.95</div></td>
-    <td class="field rating"><div class="value" data-rating="4">4</div></td>
-    <td class="field date_read"><div class="value">Dec 01, 2026</div></td>
-    <td class="field date_added"><div class="value">Nov 30, 2026</div></td>
-    <td class="field shelves"><div class="value">fiction favorites</div></td>
-  </tr>
+<tr id="review_9032793827" class="bookalike review">
+  <td class="field cover"><label>cover</label><div class="value"><div class="js-tooltipTrigger tooltipTrigger" data-resource-type="Book" data-resource-id="32919876">
+    <a href="/book/show/32919876"><img alt="The Nakano Thrift Shop" id="cover_review_9032793827" src="https://i.gr-assets.com/images/S/compressed.photo.goodreads.com/books/1500000000l/32919876._SY75_.jpg" /></a>
+  </div></div></td>
+  <td class="field title"><label>title</label><div class="value">    <a title="The Nakano Thrift Shop" href="/book/show/32919876">
+      The Nakano Thrift Shop
+</a></div></td>
+  <td class="field author"><label>author</label><div class="value">      <a href="/author/show/20079.Hiromi_Kawakami">Kawakami, Hiromi</a>
+        <span title="Goodreads Author!">*</span>
+</div></td>
+  <td class="field isbn13" style="display: none"><label>isbn13</label><div class="value">    9780143132165
+</div></td>
+  <td class="field num_pages" style="display: none"><label>num pages</label><div class="value"><nobr>
+        224
+        <span class="greyText">pp</span>
+      </nobr></div></td>
+  <td class="field avg_rating"><label>avg rating</label><div class="value">    3.36
+</div></td>
+  <td class="field date_pub" style="display: none"><label>date pub</label><div class="value">      Jan 01, 2005
+</div></td>
+<td class="field rating"><label>my rating</label><div class="value">
+  <div class="stars" data-resource-id="32919876" data-user-id="33494702" data-rating="4.25"><a class="star on" title="did not like it" href="#">1 of 5 stars</a></div>
+</div></td>
+<td class="field shelves"><label>shelves</label><div class="value">
+  <span id="shelfList33494702_32919876"><a class="shelfLink" title="View all books in Tadek&#39;s read shelf." href="https://www.goodreads.com/review/list/33494702?shelf=read">read</a>, <a class="shelfLink" href="https://www.goodreads.com/review/list/33494702?shelf=japan">japan</a></span><br /><a class="shelfChooserLink smallText" href="#">[edit]</a>
+</div></td>
+<td class="field review" style="display: none"><label>review</label><div class="value">
+<span id="freeTextContainerreview9032793827">**spoiler alert** Works surprisingly well&hellip;</span>
+  <span id="freeTextreview9032793827" style="display:none">**spoiler alert** Works surprisingly well for a low-key book.<br />Second line.</span>
+  <a data-text-id="review9032793827" href="#">...more</a>
+  <a class="smallText actionLinkLite editLink" href="/review/edit/32919876">[edit]</a>
+</div></td>
+<td class="field date_read"><label>date read</label><div class="value">
+  <div class="date_row"><div class="editable_date">
+    <span class="date_read_value">Nov 10, 2026</span>
+    <a class="floatingBoxLink smallText" href="#">[edit]</a>
+  </div></div>
+</div></td>
+<td class="field date_added"><label>date added</label><div class="value">
+    <span title="October 17, 2026">
+    Oct 17, 2026
+  </span>
+</div></td>
+</tr>
+<tr id="review_9145935660" class="bookalike review">
+  <td class="field title"><label>title</label><div class="value"><a title="The Beach" href="/book/show/607639">The Beach</a></div></td>
+  <td class="field author"><label>author</label><div class="value"><a href="/author/show/1.Alex_Garland">Garland, Alex</a></div></td>
+  <td class="field rating"><label>my rating</label><div class="value"><div class="stars" data-rating="0.0"></div></div></td>
+  <td class="field review" style="display: none"><label>review</label><div class="value"><a href="/review/edit/607639?report_event=true">Write a review</a></div></td>
+  <td class="field date_read"><label>date read</label><div class="value"><span class="greyText">not set</span></div></td>
+</tr>
 </table>
 """
 
@@ -232,17 +273,31 @@ class HtmlFallbackTests(unittest.TestCase):
 
     def test_parse_html_shelf_page(self) -> None:
         records = parse_html_shelf_page(SAMPLE_HTML_PAGE, "read")
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 2)
         rec = records[0]
-        self.assertEqual(rec.book_id, "52028874")
-        self.assertEqual(rec.review_id, "9164362597")
-        self.assertEqual(rec.title, "Mouse")
-        self.assertEqual(rec.author_name, "Murata, Sayaka")
+        self.assertEqual(rec.book_id, "32919876")
+        self.assertEqual(rec.review_id, "9032793827")
+        self.assertEqual(rec.title, "The Nakano Thrift Shop")
+        self.assertEqual(rec.author_name, "Hiromi Kawakami")
         self.assertEqual(rec.source_kind, "html")
-        self.assertEqual(rec.user_rating, 4)
-        self.assertEqual(rec.num_pages, 189)
-        self.assertAlmostEqual(rec.average_rating, 3.95)
-        self.assertIn("fiction", rec.shelves)
+        self.assertEqual(rec.user_rating, 4.25)
+        self.assertEqual(rec.num_pages, 224)
+        self.assertEqual(rec.isbn, "9780143132165")
+        self.assertAlmostEqual(rec.average_rating, 3.36)
+        self.assertEqual(rec.published_year, 2005)
+        self.assertEqual(rec.shelves, ["read", "japan"])
+        self.assertEqual(rec.user_review, "Works surprisingly well for a low-key book. Second line.")
+        self.assertEqual(rec.user_read_at, "2026-11-10T00:00:00+00:00")
+        self.assertEqual(rec.user_date_added, "2026-10-17T00:00:00+00:00")
+        self.assertEqual(
+            rec.image_url,
+            "https://i.gr-assets.com/images/S/compressed.photo.goodreads.com/books/1500000000l/32919876.jpg",
+        )
+        unrated = records[1]
+        self.assertEqual(unrated.author_name, "Alex Garland")
+        self.assertIsNone(unrated.user_rating)
+        self.assertIsNone(unrated.user_review)
+        self.assertIsNone(unrated.user_read_at)
 
     def test_rss_404_after_auth_falls_back_to_html(self) -> None:
         client = GoodreadsRssClient(
@@ -251,7 +306,7 @@ class HtmlFallbackTests(unittest.TestCase):
             password="secret",
         )
 
-        def fake_request(url, data=None, headers=None, user_agent=None):
+        def fake_request(url, data=None, headers=None, user_agent=None, timeout_seconds=None):
             if "list_rss" in url:
                 raise RuntimeError("Goodreads request failed: HTTP 404 Page not found")
             if "review/list/" in url:
@@ -263,15 +318,94 @@ class HtmlFallbackTests(unittest.TestCase):
                 records, pages = client.fetch_shelf_records("read", max_pages=1, per_page=100)
         self.assertGreaterEqual(ensure_authenticated.call_count, 1)
         self.assertEqual(pages, 1)
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 2)
         self.assertEqual(records[0].source_kind, "html")
 
     def test_rss_404_without_credentials_falls_back_to_html_error(self) -> None:
         client = GoodreadsRssClient(user_id="33494702")
 
-        def fake_request(url, data=None, headers=None, user_agent=None):
+        def fake_request(url, data=None, headers=None, user_agent=None, timeout_seconds=None):
             raise RuntimeError("Goodreads request failed: HTTP 404 Page not found")
 
         with patch.object(client, "_request", side_effect=fake_request):
             with self.assertRaises(GoodreadsAuthError):
                 client.fetch_shelf_records("read", max_pages=1, per_page=100)
+
+
+class CookieSessionTests(unittest.TestCase):
+    def test_load_cookie_header(self) -> None:
+        jar = load_session_cookies("Cookie: at-main=Atza|abc==; sess-at-main=\"xyz=\"; ubid-main=1")
+        values = {cookie.name: cookie.value for cookie in jar}
+        self.assertEqual(values["at-main"], "Atza|abc==")
+        self.assertEqual(values["sess-at-main"], '"xyz="')
+        self.assertEqual(len(values), 3)
+
+    def test_load_netscape_cookie_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "cookies.txt"
+            path.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".goodreads.com\tTRUE\t/\tTRUE\t1824655680\tat-main\tAtza|abc\n"
+                "#HttpOnly_www.goodreads.com\tFALSE\t/\tTRUE\t0\t_session_id2\tdef\n"
+                ".amazon.com\tTRUE\t/\tTRUE\t0\tother\tignored\n",
+                encoding="utf-8",
+            )
+            jar = load_session_cookies(cookie_file=path)
+        self.assertEqual(sorted(cookie.name for cookie in jar), ["_session_id2", "at-main"])
+
+    def test_missing_cookie_file_fails_sync_not_startup(self) -> None:
+        client = GoodreadsRssClient(user_id="33494702", cookie_file="/nonexistent/cookies.txt")
+        self.assertTrue(client.configured())
+        with self.assertRaisesRegex(Exception, "does not exist"):
+            client.fetch_shelf_records("read", max_pages=1, per_page=100)
+
+    def test_empty_cookie_is_not_a_session(self) -> None:
+        self.assertIsNone(load_session_cookies("  "))
+        self.assertFalse(GoodreadsRssClient(cookie="").using_cookie)
+
+    def test_cookie_session_uses_html_and_skips_rss_and_password_auth(self) -> None:
+        client = GoodreadsRssClient(cookie="at-main=abc", page_delay_seconds=0)
+        urls = []
+
+        def fake_request(url, data=None, headers=None, user_agent=None, timeout_seconds=None):
+            urls.append(url)
+            if url.endswith("/review/list"):
+                return ("https://www.goodreads.com/review/list/33494702", "")
+            if "/review/list/33494702?" in url:
+                return (url, SAMPLE_HTML_PAGE)
+            raise AssertionError(f"unexpected url {url}")
+
+        with patch.object(client, "_request", side_effect=fake_request):
+            records, pages = client.fetch_shelf_records("read", max_pages=3, per_page=100)
+        self.assertEqual(client.user_id, "33494702")
+        self.assertEqual(pages, 1)
+        self.assertEqual(len(records), 2)
+        self.assertFalse(any("list_rss" in url for url in urls))
+
+    def test_expired_cookie_raises_clear_error(self) -> None:
+        client = GoodreadsRssClient(user_id="33494702", cookie="at-main=abc")
+        with patch.object(
+            client,
+            "_request",
+            return_value=("https://www.goodreads.com/user/sign_in?returnurl=x", "<title>Sign in</title>"),
+        ):
+            with self.assertRaisesRegex(GoodreadsAuthError, "expired"):
+                client.fetch_shelf_records("read", max_pages=1, per_page=100)
+
+    def test_html_page_retries_once_on_timeout(self) -> None:
+        client = GoodreadsRssClient(user_id="33494702", cookie="at-main=abc", page_delay_seconds=0)
+        responses = [
+            RuntimeError("Goodreads request failed: The read operation timed out"),
+            ("https://www.goodreads.com/review/list/33494702?page=1", SAMPLE_HTML_PAGE),
+        ]
+
+        def fake_request(*_args, **_kwargs):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with patch.object(client, "_request", side_effect=fake_request):
+            with patch("goodreads_client.time.sleep"):
+                records, _ = client.fetch_shelf_records("read", max_pages=1, per_page=100)
+        self.assertEqual(len(records), 2)
