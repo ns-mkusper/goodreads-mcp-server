@@ -141,11 +141,12 @@ class GoodreadsService:
                 )
                 raise
             self.store.upsert_records(records)
+            source_kind = records[0].source_kind if records else "rss"
             self.store.set_sync_state(
                 shelf,
                 item_count=len(records),
                 pages_fetched=pages_fetched,
-                source="rss",
+                source=source_kind,
                 error=None,
             )
             results.append(
@@ -153,6 +154,7 @@ class GoodreadsService:
                     "shelf": shelf,
                     "items": len(records),
                     "pages_fetched": pages_fetched,
+                    "source": source_kind,
                 }
             )
         return {

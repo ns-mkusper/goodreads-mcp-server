@@ -12,7 +12,11 @@ It keeps a local SQLite store of:
 - sync metadata
 
 The current live adapter uses Goodreads shelf RSS feeds backed by a local
-normalized store. It can run against a public Goodreads profile or sign in with
+normalized store. Goodreads removed the public `list_rss` endpoint (it now
+returns HTTP 404, even when authenticated), so when RSS 404s the client
+authenticates and falls back to scraping the authenticated HTML shelf
+list (`/review/list`). HTML rows carry ratings/dates but not review
+bodies, so previously synced review text is preserved from the cache. It can run against a public Goodreads profile or sign in with
 Goodreads credentials and discover the profile identity automatically. A
 Goodreads CSV export can be used as a bootstrap or repair input, but it is not
 the primary path.
