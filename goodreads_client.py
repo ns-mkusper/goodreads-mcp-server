@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import http.cookiejar
 import re
 import urllib.error
@@ -35,6 +36,17 @@ GOODREADS_SIGNIN_URL = (
 PROFILE_ID_RE = re.compile(r"/(?:user/show|review/list|review/list_rss)/(\d+)")
 REVIEW_ID_RE = re.compile(r"/review/show/(\d+)")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
+BOOK_ID_RE = re.compile(r"/book/show/(\d+)")
+REVIEW_ROW_RE = re.compile(r'<tr[^>]*id="review_(\d+)"[^>]*>(.*?)</tr>', re.S)
+CELL_RE = re.compile(r'<td[^>]*class="([^"]*)"[^>]*>(.*?)</td>', re.S)
+FORM_ACTION_RES = (
+    re.compile(r"<form[^>]*name=[\"\']signIn[\"\'][^>]*action=[\"\']([^\"\']+)[\"\']", re.I),
+    re.compile(r"<form[^>]*action=[\"\']([^\"\']+)[\"\'][^>]*name=[\"\']signIn[\"\']", re.I),
+)
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class GoodreadsConfigError(RuntimeError):
@@ -95,6 +107,83 @@ def _clean_text(value: str | None) -> str | None:
     text = HTML_TAG_RE.sub(" ", value)
     text = re.sub(r"\s+", " ", text).strip()
     return text or None
+
+
+def _clean_html_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = html.unescape(HTML_TAG_RE.sub(" ", value))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or None
+
+
+def _extract_signin_form_action(html_text: str) -> str | None:
+    for pattern in FORM_ACTION_RES:
+        match = pattern.search(html_text)
+        if match:
+            return html.unescape(match.group(1)).strip() or None
+    return None
+
+
+def parse_html_shelf_page(html_text: str, primary_shelf: str) -> list[GoodreadsBookRecord]:
+    """Parse one authenticated ``/review/list`` HTML table page.
+
+    Goodreads removed the public ``list_rss`` endpoint (HTTP 404 even when
+    authenticated), so the HTML list is the fallback source. The table rows
+    carry title/author/rating/dates; review bodies and descriptions are not
+    present, so this intentionally leaves those unset (storage merge keeps
+    any previously synced review text).
+    """
+    records: list[GoodreadsBookRecord] = []
+    for review_id, row_html in REVIEW_ROW_RE.findall(html_text):
+        cells: dict[str, str] = {}
+        for class_attr, inner in CELL_RE.findall(row_html):
+            key = class_attr.split()[-1] if class_attr.split() else ""
+            if key and key not in cells:
+                cells[key] = inner
+        book_id_match = BOOK_ID_RE.search(row_html)
+        if not book_id_match:
+            continue
+        book_id = book_id_match.group(1)
+        title = _clean_html_text(cells.get("title"))
+        if not title:
+            continue
+        rating: int | None = None
+        rating_match = re.search(
+            r"(?:data-(?:rating|value)|value)=[\"\']?\s*(5|4|3|2|1)\b", row_html
+        )
+        if rating_match:
+            rating = int(rating_match.group(1))
+        else:
+            rating_text = _clean_html_text(cells.get("rating") or cells.get("ratings"))
+            if rating_text:
+                m = re.search(r"^\s*(5|4|3|2|1)(?:\.0)?\s*$", rating_text)
+                if m:
+                    rating = int(m.group(1))
+        shelves_text = _clean_html_text(cells.get("shelves"))
+        img_match = re.search(r'<img[^>]+src="([^"]+)"', row_html)
+        records.append(
+            GoodreadsBookRecord(
+                book_id=book_id,
+                title=title,
+                author_name=_clean_html_text(cells.get("author")) or "",
+                primary_shelf=primary_shelf,
+                shelves=_split_shelves(primary_shelf, shelves_text.replace(" ", ",") if shelves_text else None),
+                source_kind="html",
+                review_id=review_id,
+                review_url=f"{GOODREADS_BASE_URL}/review/show/{review_id}",
+                book_url=f"{GOODREADS_BASE_URL}/book/show/{book_id}",
+                image_url=html.unescape(img_match.group(1)) if img_match else None,
+                isbn=_clean_html_text(cells.get("isbn13")) or _clean_html_text(cells.get("isbn")),
+                num_pages=_as_int(re.sub(r"[^0-9]", "", _clean_html_text(cells.get("num_pages")) or "") or None),
+                average_rating=_as_float(_clean_html_text(cells.get("avg_rating"))),
+                user_rating=rating,
+                user_read_at=_parse_datetime(_clean_html_text(cells.get("date_read"))),
+                user_date_added=_parse_datetime(_clean_html_text(cells.get("date_added"))),
+                user_date_created=_parse_datetime(_clean_html_text(cells.get("date_created"))),
+            )
+        )
+    return records
 
 
 def _as_int(value: str | None) -> int | None:
@@ -337,9 +426,10 @@ class GoodreadsRssClient:
         *,
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
+        user_agent: str | None = None,
     ) -> tuple[str, str]:
         request_headers = {
-            "User-Agent": self.user_agent,
+            "User-Agent": user_agent or self.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
         if headers:
@@ -363,7 +453,13 @@ class GoodreadsRssClient:
         if self._authenticated or not (self.user and self.password):
             return
 
-        _, signin_page = self._request(GOODREADS_SIGNIN_URL)
+        _, signin_page = self._request(
+            GOODREADS_SIGNIN_URL, user_agent=BROWSER_USER_AGENT
+        )
+        # The Amazon sign-in form POSTs to a per-session action URL
+        # (/ap/signin/<session-id>); posting back to the long signin URL
+        # now 404s. Fall back to the long URL only if no action is found.
+        form_action = _extract_signin_form_action(signin_page) or GOODREADS_SIGNIN_URL
         form_fields = _extract_hidden_inputs(signin_page)
         form_fields["email"] = self.user
         form_fields["password"] = self.password
@@ -372,12 +468,13 @@ class GoodreadsRssClient:
         payload = urllib.parse.urlencode(form_fields).encode()
 
         final_url, response_body = self._request(
-            GOODREADS_SIGNIN_URL,
+            form_action,
             data=payload,
             headers={
                 "Origin": GOODREADS_BASE_URL,
                 "Referer": GOODREADS_SIGNIN_URL,
             },
+            user_agent=BROWSER_USER_AGENT,
         )
         if _requires_password_reset(final_url, response_body):
             raise GoodreadsAuthError(
@@ -432,26 +529,90 @@ class GoodreadsRssClient:
         return f"{GOODREADS_BASE_URL}/review/list_rss/{user_id}?{query}"
 
     def _fetch_rss_payload(self, shelf: str, page: int, per_page: int) -> tuple[str, str]:
-        final_url, payload = self._request(
-            self._rss_url(shelf, page, per_page),
-            headers={
-                "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8",
-            },
-        )
+        """Fetch one RSS page, authenticating once if needed.
+
+        Goodreads removed the public RSS endpoint: unauthenticated (and
+        even authenticated) requests now 404 instead of redirecting to
+        sign-in, so a 404 must trigger the same auth fallback the redirect
+        path always had, not abort the sync.
+        """
+        headers = {"Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8"}
+        try:
+            final_url, payload = self._request(self._rss_url(shelf, page, per_page), headers=headers)
+        except RuntimeError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            if not (self.user and self.password):
+                raise GoodreadsAuthError(
+                    f"Goodreads RSS for shelf {shelf!r} returned 404 and no "
+                    "credentials are configured for the HTML fallback; the "
+                    "list_rss endpoint appears removed."
+                ) from exc
+            if not self._authenticated:
+                self._ensure_authenticated()
+                try:
+                    final_url, payload = self._request(
+                        self._rss_url(shelf, page, per_page), headers=headers
+                    )
+                except RuntimeError:
+                    raise GoodreadsAuthError(
+                        f"Goodreads RSS for shelf {shelf!r} returned 404 even after "
+                        "authentication; the list_rss endpoint appears removed, "
+                        "falling back to the HTML shelf list."
+                    ) from exc
+            else:
+                raise GoodreadsAuthError(
+                    f"Goodreads RSS for shelf {shelf!r} returned 404 after "
+                    "authentication; the list_rss endpoint appears removed, "
+                    "falling back to the HTML shelf list."
+                ) from exc
         if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
             if self.user and self.password and not self._authenticated:
                 self._ensure_authenticated()
-                final_url, payload = self._request(
-                    self._rss_url(shelf, page, per_page),
-                    headers={
-                        "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8",
-                    },
-                )
+                final_url, payload = self._request(self._rss_url(shelf, page, per_page), headers=headers)
             if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
                 raise GoodreadsAuthError(
                     f"Goodreads redirected shelf {shelf!r} to sign-in instead of returning RSS."
                 )
         return final_url, payload
+
+    def _html_list_url(self, shelf: str, page: int, per_page: int) -> str:
+        user_id = self._resolve_user_id()
+        query = urllib.parse.urlencode(
+            {"page": page, "per_page": per_page, "shelf": shelf, "sort": "date", "order": "d"}
+        )
+        return f"{GOODREADS_BASE_URL}/review/list/{user_id}?{query}"
+
+    def _fetch_html_shelf_records(
+        self, shelf: str, *, max_pages: int, per_page: int
+    ) -> tuple[list[GoodreadsBookRecord], int]:
+        """Fallback source when list_rss 404s: scrape the HTML shelf table."""
+        if not (self.user and self.password):
+            raise GoodreadsAuthError(
+                f"Goodreads RSS for shelf {shelf!r} is unavailable and no "
+                "credentials are configured for the HTML fallback."
+            )
+        self._ensure_authenticated()
+        records: list[GoodreadsBookRecord] = []
+        pages_fetched = 0
+        for page in range(1, max_pages + 1):
+            final_url, payload = self._request(
+                self._html_list_url(shelf, page, per_page),
+                headers={"Accept": "text/html,application/xhtml+xml"},
+            )
+            if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
+                raise GoodreadsAuthError(
+                    f"Goodreads redirected HTML shelf {shelf!r} to sign-in; "
+                    "the authenticated session is not valid."
+                )
+            page_records = parse_html_shelf_page(payload, shelf)
+            pages_fetched += 1
+            if not page_records:
+                break
+            records.extend(page_records)
+            if len(page_records) < per_page:
+                break
+        return records, pages_fetched
 
     def fetch_shelf_records(
         self, shelf: str, *, max_pages: int = 10, per_page: int = 100
@@ -463,6 +624,17 @@ class GoodreadsRssClient:
 
         self._resolve_user_id()
 
+        try:
+            return self._fetch_rss_records(shelf, max_pages=max_pages, per_page=per_page)
+        except GoodreadsAuthError:
+            # list_rss removed (404) or session required: use the HTML list.
+            return self._fetch_html_shelf_records(
+                shelf, max_pages=max_pages, per_page=per_page
+            )
+
+    def _fetch_rss_records(
+        self, shelf: str, *, max_pages: int, per_page: int
+    ) -> tuple[list[GoodreadsBookRecord], int]:
         records: list[GoodreadsBookRecord] = []
         pages_fetched = 0
         for page in range(1, max_pages + 1):
