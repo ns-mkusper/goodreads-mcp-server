@@ -4,6 +4,7 @@ import csv
 import html
 import http.cookiejar
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,11 +39,20 @@ REVIEW_ID_RE = re.compile(r"/review/show/(\d+)")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 BOOK_ID_RE = re.compile(r"/book/show/(\d+)")
 REVIEW_ROW_RE = re.compile(r'<tr[^>]*id="review_(\d+)"[^>]*>(.*?)</tr>', re.S)
-CELL_RE = re.compile(r'<td[^>]*class="([^"]*)"[^>]*>(.*?)</td>', re.S)
+CELL_RE = re.compile(r'<td[^>]*class="(field [^"]*)"[^>]*>(.*?)</td>', re.S)
+LABEL_RE = re.compile(r"<label>.*?</label>", re.S)
+EDIT_LINK_RE = re.compile(r"<a[^>]*>\s*\[edit\]\s*</a>", re.S)
+SHELF_LINK_RE = re.compile(r'<a[^>]*class="shelfLink"[^>]*>([^<]+)</a>')
+DATE_READ_RE = re.compile(r'class="date_read_value">([^<]+)<')
+FREE_TEXT_RE = re.compile(r'<span[^>]*id="freeTextreview\d+"[^>]*>(.*?)</span>', re.S)
+FREE_TEXT_CONTAINER_RE = re.compile(r'<span[^>]*id="freeTextContainerreview\d+"[^>]*>(.*?)</span>', re.S)
+COVER_SIZE_RE = re.compile(r"\._S[XY]\d+_(?=\.)")
 FORM_ACTION_RES = (
     re.compile(r"<form[^>]*name=[\"\']signIn[\"\'][^>]*action=[\"\']([^\"\']+)[\"\']", re.I),
     re.compile(r"<form[^>]*action=[\"\']([^\"\']+)[\"\'][^>]*name=[\"\']signIn[\"\']", re.I),
 )
+HTML_TIMEOUT_SECONDS = 60
+SPOILER_PREFIX = "**spoiler alert**"
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -74,7 +84,7 @@ class GoodreadsBookRecord:
     num_pages: int | None = None
     average_rating: float | None = None
     published_year: int | None = None
-    user_rating: int | None = None
+    user_rating: float | int | None = None
     user_review: str | None = None
     user_read_at: str | None = None
     user_date_added: str | None = None
@@ -88,7 +98,7 @@ def _parse_datetime(value: str | None) -> str | None:
     try:
         parsed = parsedate_to_datetime(value)
     except (TypeError, ValueError):
-        for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%m/%d/%Y"):
+        for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%m/%d/%Y", "%b %d, %Y", "%B %d, %Y", "%b %Y", "%Y"):
             try:
                 parsed = datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
                 break
@@ -125,62 +135,115 @@ def _extract_signin_form_action(html_text: str) -> str | None:
     return None
 
 
+def _html_field_text(cell_html: str | None) -> str | None:
+    if not cell_html:
+        return None
+    cell_html = LABEL_RE.sub("", cell_html)
+    cell_html = EDIT_LINK_RE.sub("", cell_html)
+    return _clean_html_text(cell_html)
+
+
+def _html_rating(cell_html: str | None) -> float | int | None:
+    """Return the user's star rating; Goodreads now allows quarter stars."""
+    match = re.search(r'data-rating="([0-9.]+)"', cell_html or "")
+    rating = _as_float(match.group(1)) if match else None
+    if not rating:
+        return None
+    return int(rating) if rating.is_integer() else rating
+
+
+def _html_review_text(cell_html: str | None) -> str | None:
+    if not cell_html:
+        return None
+    # The full text sits in a hidden "freeText" span next to the truncated
+    # "freeTextContainer" one.
+    for pattern in (FREE_TEXT_RE, FREE_TEXT_CONTAINER_RE):
+        match = pattern.search(cell_html)
+        if match:
+            text = re.sub(r"<br\s*/?>", "\n", match.group(1), flags=re.I)
+            text = _clean_html_text(text)
+            if text and text.startswith(SPOILER_PREFIX):
+                text = text[len(SPOILER_PREFIX):].strip() or None
+            return text
+    return None
+
+
+def _html_author(cell_html: str | None) -> str:
+    """Return "First Last" like RSS did; the table shows "Last, First"."""
+    match = re.search(r"<a[^>]*>(.*?)</a>", cell_html or "", re.S)
+    name = _clean_html_text(match.group(1) if match else _html_field_text(cell_html)) or ""
+    name = name.rstrip(" *")
+    if name.count(",") == 1:
+        last, first = (part.strip() for part in name.split(","))
+        if last and first:
+            name = f"{first} {last}"
+    return name
+
+
+def _html_year(cell_html: str | None) -> int | None:
+    match = re.search(r"\b(\d{4})\b", _html_field_text(cell_html) or "")
+    return int(match.group(1)) if match else None
+
+
 def parse_html_shelf_page(html_text: str, primary_shelf: str) -> list[GoodreadsBookRecord]:
     """Parse one authenticated ``/review/list`` HTML table page.
 
-    Goodreads removed the public ``list_rss`` endpoint (HTTP 404 even when
-    authenticated), so the HTML list is the fallback source. The table rows
-    carry title/author/rating/dates; review bodies and descriptions are not
-    present, so this intentionally leaves those unset (storage merge keeps
-    any previously synced review text).
+    Goodreads removed the ``list_rss`` endpoint, so the HTML shelf list is
+    the live source. Every row carries all columns (hidden ones use
+    ``display: none``), including the full review text, but not the book
+    description.
     """
     records: list[GoodreadsBookRecord] = []
     for review_id, row_html in REVIEW_ROW_RE.findall(html_text):
         cells: dict[str, str] = {}
         for class_attr, inner in CELL_RE.findall(row_html):
-            key = class_attr.split()[-1] if class_attr.split() else ""
+            classes = class_attr.split()
+            key = classes[-1] if classes else ""
             if key and key not in cells:
                 cells[key] = inner
         book_id_match = BOOK_ID_RE.search(row_html)
         if not book_id_match:
             continue
         book_id = book_id_match.group(1)
-        title = _clean_html_text(cells.get("title"))
+        title_cell = cells.get("title") or ""
+        title_attr = re.search(r'<a[^>]*title="([^"]*)"', title_cell)
+        title = (
+            _clean_html_text(title_attr.group(1)) if title_attr else None
+        ) or _html_field_text(title_cell)
         if not title:
             continue
-        rating: int | None = None
-        rating_match = re.search(
-            r"(?:data-(?:rating|value)|value)=[\"\']?\s*(5|4|3|2|1)\b", row_html
+        shelves = [
+            html.unescape(name).strip()
+            for name in SHELF_LINK_RE.findall(cells.get("shelves") or "")
+            if name.strip()
+        ]
+        date_read = DATE_READ_RE.search(cells.get("date_read") or "")
+        date_added = re.search(r'<span title="([^"]+)"', cells.get("date_added") or "")
+        img_match = re.search(r'<img[^>]+src="([^"]+)"', cells.get("cover") or row_html)
+        image_url = (
+            COVER_SIZE_RE.sub("", html.unescape(img_match.group(1))) if img_match else None
         )
-        if rating_match:
-            rating = int(rating_match.group(1))
-        else:
-            rating_text = _clean_html_text(cells.get("rating") or cells.get("ratings"))
-            if rating_text:
-                m = re.search(r"^\s*(5|4|3|2|1)(?:\.0)?\s*$", rating_text)
-                if m:
-                    rating = int(m.group(1))
-        shelves_text = _clean_html_text(cells.get("shelves"))
-        img_match = re.search(r'<img[^>]+src="([^"]+)"', row_html)
         records.append(
             GoodreadsBookRecord(
                 book_id=book_id,
                 title=title,
-                author_name=_clean_html_text(cells.get("author")) or "",
+                author_name=_html_author(cells.get("author")),
                 primary_shelf=primary_shelf,
-                shelves=_split_shelves(primary_shelf, shelves_text.replace(" ", ",") if shelves_text else None),
+                shelves=_split_shelves(primary_shelf, ",".join(shelves)),
                 source_kind="html",
                 review_id=review_id,
                 review_url=f"{GOODREADS_BASE_URL}/review/show/{review_id}",
                 book_url=f"{GOODREADS_BASE_URL}/book/show/{book_id}",
-                image_url=html.unescape(img_match.group(1)) if img_match else None,
-                isbn=_clean_html_text(cells.get("isbn13")) or _clean_html_text(cells.get("isbn")),
-                num_pages=_as_int(re.sub(r"[^0-9]", "", _clean_html_text(cells.get("num_pages")) or "") or None),
-                average_rating=_as_float(_clean_html_text(cells.get("avg_rating"))),
-                user_rating=rating,
-                user_read_at=_parse_datetime(_clean_html_text(cells.get("date_read"))),
-                user_date_added=_parse_datetime(_clean_html_text(cells.get("date_added"))),
-                user_date_created=_parse_datetime(_clean_html_text(cells.get("date_created"))),
+                image_url=image_url,
+                isbn=_html_field_text(cells.get("isbn13")) or _html_field_text(cells.get("isbn")),
+                num_pages=_as_int(re.sub(r"[^0-9]", "", _html_field_text(cells.get("num_pages")) or "") or None),
+                average_rating=_as_float(_html_field_text(cells.get("avg_rating"))),
+                published_year=_html_year(cells.get("date_pub")) or _html_year(cells.get("date_pub_edition")),
+                user_rating=_html_rating(cells.get("rating")),
+                user_review=_html_review_text(cells.get("review")),
+                user_read_at=_parse_datetime(date_read.group(1).strip()) if date_read else None,
+                user_date_added=_parse_datetime(date_added.group(1).strip()) if date_added else None,
+                user_date_created=_parse_datetime(date_added.group(1).strip()) if date_added else None,
             )
         )
     return records
@@ -388,6 +451,54 @@ def _requires_browser_verification(final_url: str, payload: str) -> bool:
     )
 
 
+def _cookie(name: str, value: str, domain: str = ".goodreads.com") -> http.cookiejar.Cookie:
+    return http.cookiejar.Cookie(
+        version=0, name=name, value=value, port=None, port_specified=False,
+        domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
+        path="/", path_specified=True, secure=True, expires=None, discard=False,
+        comment=None, comment_url=None, rest={},
+    )
+
+
+def load_session_cookies(
+    cookie_header: str | None = None, cookie_file: str | Path | None = None
+) -> http.cookiejar.CookieJar | None:
+    """Build a cookie jar from a browser session.
+
+    Accepts a raw ``Cookie:`` header value (``a=b; c=d``) or a file holding
+    either that or a Netscape ``cookies.txt`` export. Goodreads mints its
+    short-lived ``_session_id2`` from the long-lived Amazon tokens
+    (``at-main``, ``sess-at-main``, ...) on the first redirect, so the jar
+    must persist cookies set during redirects.
+    """
+    jar = http.cookiejar.CookieJar()
+    text = cookie_header or ""
+    if cookie_file:
+        path = Path(cookie_file)
+        if not path.exists():
+            raise GoodreadsConfigError(f"GOODREADS_COOKIE_FILE {str(path)!r} does not exist.")
+        text = path.read_text(encoding="utf-8")
+    if "\t" in text:
+        for line in text.splitlines():
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            fields = line.split("\t")
+            if line.startswith("#") or len(fields) != 7:
+                continue
+            domain, _, _, _, _, name, value = fields
+            if "goodreads.com" in domain:
+                jar.set_cookie(_cookie(name, value, domain))
+        return jar if len(jar) else None
+    text = text.strip()
+    if text.lower().startswith("cookie:"):
+        text = text[len("cookie:"):]
+    for part in text.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip():
+            jar.set_cookie(_cookie(name.strip(), value.strip()))
+    return jar if len(jar) else None
+
+
 class GoodreadsRssClient:
     def __init__(
         self,
@@ -396,8 +507,11 @@ class GoodreadsRssClient:
         user_id: str | None = None,
         user: str | None = None,
         password: str | None = None,
+        cookie: str | None = None,
+        cookie_file: str | Path | None = None,
         timeout_seconds: int = 20,
         user_agent: str = "openteams-goodreads-mcp/1.0",
+        page_delay_seconds: float = 1.0,
     ) -> None:
         self.profile_url = profile_url
         self.user_id = extract_user_id(profile_url, user_id) if (profile_url or user_id) else None
@@ -405,16 +519,34 @@ class GoodreadsRssClient:
         self.password = password or None
         self.timeout_seconds = timeout_seconds
         self.user_agent = user_agent
-        self._cookie_jar: http.cookiejar.CookieJar | None = None
+        self.page_delay_seconds = page_delay_seconds
+        # A bad cookie file must not stop the server from serving its cache;
+        # report it when a sync runs instead.
+        self._cookie_error: str | None = None
+        try:
+            self._cookie_jar: http.cookiejar.CookieJar | None = load_session_cookies(cookie, cookie_file)
+        except (GoodreadsConfigError, OSError) as exc:
+            self._cookie_jar = None
+            self._cookie_error = str(exc)
+        self.using_cookie = self._cookie_jar is not None
         self._opener: urllib.request.OpenerDirector | None = None
-        self._authenticated = False
+        # A browser session is already signed in; never run the Amazon
+        # password flow (it now ends in a CAPTCHA puzzle) on top of it.
+        self._authenticated = self.using_cookie
 
     def configured(self) -> bool:
-        return bool(self.user_id or self.profile_url or (self.user and self.password))
+        return bool(
+            self._cookie_error
+            or self.user_id or self.profile_url or self.using_cookie or (self.user and self.password)
+        )
+
+    def _has_session(self) -> bool:
+        return self.using_cookie or bool(self.user and self.password)
 
     def _ensure_opener(self) -> urllib.request.OpenerDirector:
         if self._opener is None:
-            self._cookie_jar = http.cookiejar.CookieJar()
+            if self._cookie_jar is None:
+                self._cookie_jar = http.cookiejar.CookieJar()
             self._opener = urllib.request.build_opener(
                 urllib.request.HTTPCookieProcessor(self._cookie_jar)
             )
@@ -427,6 +559,7 @@ class GoodreadsRssClient:
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
         user_agent: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> tuple[str, str]:
         request_headers = {
             "User-Agent": user_agent or self.user_agent,
@@ -437,9 +570,9 @@ class GoodreadsRssClient:
         if data is not None:
             request_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         request = urllib.request.Request(url, data=data, headers=request_headers)
-        opener = self._ensure_opener() if (self.user and self.password) else urllib.request.build_opener()
+        opener = self._ensure_opener() if self._has_session() else urllib.request.build_opener()
         try:
-            with opener.open(request, timeout=self.timeout_seconds) as response:
+            with opener.open(request, timeout=timeout_seconds or self.timeout_seconds) as response:
                 return response.geturl(), response.read().decode("utf-8", "ignore")
         except urllib.error.HTTPError as exc:
             details = exc.read().decode("utf-8", "ignore")
@@ -448,6 +581,8 @@ class GoodreadsRssClient:
             ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Goodreads request failed: {exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            raise RuntimeError(f"Goodreads request failed: {exc}") from exc
 
     def _ensure_authenticated(self) -> None:
         if self._authenticated or not (self.user and self.password):
@@ -494,9 +629,10 @@ class GoodreadsRssClient:
         if self.profile_url:
             self.user_id = extract_user_id(self.profile_url, None)
             return self.user_id
-        if not (self.user and self.password):
+        if not self._has_session():
             raise GoodreadsConfigError(
-                "Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID, or GOODREADS_USER and GOODREADS_PASS."
+                "Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID, GOODREADS_COOKIE(_FILE), "
+                "or GOODREADS_USER and GOODREADS_PASS."
             )
 
         self._ensure_authenticated()
@@ -505,7 +641,7 @@ class GoodreadsRssClient:
             f"{GOODREADS_BASE_URL}/mybooks",
             GOODREADS_BASE_URL,
         ):
-            final_url, body = self._request(candidate_url)
+            final_url, body = self._request(candidate_url, user_agent=BROWSER_USER_AGENT)
             resolved_user_id = _extract_profile_id_from_text(final_url) or _extract_profile_id_from_text(body)
             if resolved_user_id:
                 self.user_id = resolved_user_id
@@ -542,11 +678,12 @@ class GoodreadsRssClient:
         except RuntimeError as exc:
             if "HTTP 404" not in str(exc):
                 raise
-            if not (self.user and self.password):
+            if not self._has_session():
                 raise GoodreadsAuthError(
-                    f"Goodreads RSS for shelf {shelf!r} returned 404 and no "
-                    "credentials are configured for the HTML fallback; the "
-                    "list_rss endpoint appears removed."
+                    f"Goodreads RSS for shelf {shelf!r} returned 404 (list_rss was "
+                    "removed) and no signed-in session is configured. Set "
+                    "GOODREADS_COOKIE or GOODREADS_COOKIE_FILE from a browser that "
+                    "is logged in to Goodreads."
                 ) from exc
             if not self._authenticated:
                 self._ensure_authenticated()
@@ -583,24 +720,48 @@ class GoodreadsRssClient:
         )
         return f"{GOODREADS_BASE_URL}/review/list/{user_id}?{query}"
 
+    def _fetch_html_page(self, url: str) -> tuple[str, str]:
+        # A 100-row page renders server-side in ~7s and spikes well past
+        # that when cold, so allow a longer timeout and one retry.
+        timeout = max(self.timeout_seconds, HTML_TIMEOUT_SECONDS)
+        for attempt in range(2):
+            try:
+                return self._request(
+                    url,
+                    headers={"Accept": "text/html,application/xhtml+xml"},
+                    user_agent=BROWSER_USER_AGENT,
+                    timeout_seconds=timeout,
+                )
+            except RuntimeError as exc:
+                if attempt or "HTTP 4" in str(exc):
+                    raise
+                time.sleep(max(self.page_delay_seconds, 1.0) * 5)
+        raise AssertionError("unreachable")
+
     def _fetch_html_shelf_records(
         self, shelf: str, *, max_pages: int, per_page: int
     ) -> tuple[list[GoodreadsBookRecord], int]:
-        """Fallback source when list_rss 404s: scrape the HTML shelf table."""
-        if not (self.user and self.password):
+        """Scrape the signed-in HTML shelf table (list_rss is gone)."""
+        if not self._has_session():
             raise GoodreadsAuthError(
-                f"Goodreads RSS for shelf {shelf!r} is unavailable and no "
-                "credentials are configured for the HTML fallback."
+                f"Goodreads RSS for shelf {shelf!r} is unavailable and no signed-in "
+                "session is configured. Set GOODREADS_COOKIE or GOODREADS_COOKIE_FILE "
+                "from a browser that is logged in to Goodreads."
             )
         self._ensure_authenticated()
         records: list[GoodreadsBookRecord] = []
         pages_fetched = 0
         for page in range(1, max_pages + 1):
-            final_url, payload = self._request(
-                self._html_list_url(shelf, page, per_page),
-                headers={"Accept": "text/html,application/xhtml+xml"},
-            )
+            if page > 1 and self.page_delay_seconds > 0:
+                time.sleep(self.page_delay_seconds)
+            final_url, payload = self._fetch_html_page(self._html_list_url(shelf, page, per_page))
             if "/user/sign_in" in final_url or _looks_like_sign_in_page(payload):
+                if self.using_cookie:
+                    raise GoodreadsAuthError(
+                        f"Goodreads redirected shelf {shelf!r} to sign-in: the browser "
+                        "session cookie has expired or was signed out. Export fresh "
+                        "cookies from a logged-in browser into GOODREADS_COOKIE(_FILE)."
+                    )
                 raise GoodreadsAuthError(
                     f"Goodreads redirected HTML shelf {shelf!r} to sign-in; "
                     "the authenticated session is not valid."
@@ -619,11 +780,18 @@ class GoodreadsRssClient:
     ) -> tuple[list[GoodreadsBookRecord], int]:
         if not self.configured():
             raise GoodreadsConfigError(
-                "Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID, or GOODREADS_USER and GOODREADS_PASS before syncing."
+                "Set GOODREADS_COOKIE or GOODREADS_COOKIE_FILE (plus GOODREADS_USER_ID or "
+                "GOODREADS_PROFILE_URL if known) before syncing."
             )
 
+        if self._cookie_error:
+            raise GoodreadsConfigError(self._cookie_error)
         self._resolve_user_id()
 
+        if self.using_cookie:
+            return self._fetch_html_shelf_records(
+                shelf, max_pages=max_pages, per_page=per_page
+            )
         try:
             return self._fetch_rss_records(shelf, max_pages=max_pages, per_page=per_page)
         except GoodreadsAuthError:

@@ -25,6 +25,8 @@ class GoodreadsService:
             user_id=os.getenv("GOODREADS_USER_ID", "").strip() or None,
             user=os.getenv("GOODREADS_USER", "").strip() or None,
             password=os.getenv("GOODREADS_PASS", "") or None,
+            cookie=os.getenv("GOODREADS_COOKIE", "").strip() or None,
+            cookie_file=os.getenv("GOODREADS_COOKIE_FILE", "").strip() or None,
             timeout_seconds=int(os.getenv("GOODREADS_HTTP_TIMEOUT_SECONDS", "20")),
             user_agent=os.getenv("GOODREADS_USER_AGENT", "openteams-goodreads-mcp/1.0"),
         )
@@ -62,7 +64,7 @@ class GoodreadsService:
     def maybe_refresh(self) -> dict[str, Any] | None:
         """Keep the store fresh without making read tools wait on Goodreads.
 
-        A full shelf sync is dozens of RSS pages (over a minute for a large
+        A full shelf sync is dozens of shelf pages (over a minute for a large
         library), longer than MCP clients wait for a tool call. With cached
         books the refresh runs in a background thread and the caller gets the
         cached data right away; only an empty store syncs inline.
@@ -107,7 +109,7 @@ class GoodreadsService:
         self.ensure_initialized()
         if not self.client.configured():
             raise GoodreadsConfigError(
-                "Set GOODREADS_PROFILE_URL or GOODREADS_USER_ID, or GOODREADS_USER and GOODREADS_PASS before syncing."
+                "Set GOODREADS_COOKIE or GOODREADS_COOKIE_FILE (a logged-in browser session) before syncing."
             )
 
         shelves = shelves or self.default_shelves
@@ -136,12 +138,12 @@ class GoodreadsService:
                     shelf,
                     item_count=0,
                     pages_fetched=0,
-                    source="rss",
+                    source="html" if self.client.using_cookie else "rss",
                     error=str(exc),
                 )
                 raise
             self.store.upsert_records(records)
-            source_kind = records[0].source_kind if records else "rss"
+            source_kind = records[0].source_kind if records else ("html" if self.client.using_cookie else "rss")
             self.store.set_sync_state(
                 shelf,
                 item_count=len(records),
@@ -171,6 +173,7 @@ class GoodreadsService:
         status["user_id"] = self.client.user_id
         status["profile_url"] = self.client.profile_url
         status["using_credentials"] = bool(self.client.user and self.client.password)
+        status["using_cookie"] = self.client.using_cookie
         status["default_shelves"] = self.default_shelves
         status["auto_refresh_minutes"] = self.auto_refresh_minutes
         return status
@@ -200,7 +203,7 @@ def sync_public_profile(
     shelves: list[str] | None = None,
     max_pages_per_shelf: int | None = None,
 ) -> dict[str, Any]:
-    """Fetch Goodreads public RSS feeds into the local normalized store."""
+    """Fetch Goodreads shelves (signed-in HTML list, or legacy RSS) into the local store."""
 
     return service.sync_public_profile(
         force=force,
